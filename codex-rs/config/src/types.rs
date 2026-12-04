@@ -352,6 +352,8 @@ pub struct MemoriesToml {
     /// Minimum remaining percentage required in Codex rate-limit windows before memory startup runs.
     #[schemars(range(min = 0, max = 100))]
     pub min_rate_limit_remaining_percent: Option<i64>,
+    /// Provider used for memory extraction and consolidation. Defaults to the conversation provider.
+    pub model_provider: Option<String>,
     /// Model used for thread summarisation.
     pub extract_model: Option<String>,
     /// Model used for memory consolidation.
@@ -375,6 +377,7 @@ pub struct MemoriesConfig {
     pub max_rollouts_per_startup: usize,
     pub min_rollout_idle_hours: i64,
     pub min_rate_limit_remaining_percent: i64,
+    pub model_provider: Option<String>,
     pub extract_model: Option<String>,
     pub consolidation_model: Option<String>,
     pub consolidation_service_tier: String,
@@ -395,6 +398,7 @@ impl Default for MemoriesConfig {
             max_rollouts_per_startup: DEFAULT_MEMORIES_MAX_ROLLOUTS_PER_STARTUP,
             min_rollout_idle_hours: DEFAULT_MEMORIES_MIN_ROLLOUT_IDLE_HOURS,
             min_rate_limit_remaining_percent: DEFAULT_MEMORIES_MIN_RATE_LIMIT_REMAINING_PERCENT,
+            model_provider: None,
             extract_model: None,
             consolidation_model: None,
             consolidation_service_tier: SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string(),
@@ -444,6 +448,7 @@ impl From<MemoriesToml> for MemoriesConfig {
                 .min_rate_limit_remaining_percent
                 .unwrap_or(defaults.min_rate_limit_remaining_percent)
                 .clamp(0, 100),
+            model_provider: toml.model_provider,
             extract_model: toml.extract_model,
             consolidation_model: toml.consolidation_model,
             consolidation_service_tier: toml

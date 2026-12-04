@@ -124,6 +124,19 @@ fn deserialize_skill_config_with_path_selector() {
 }
 
 #[test]
+fn memories_config_preserves_explicit_provider_without_changing_model_defaults() {
+    let parsed: MemoriesToml =
+        toml::from_str("model_provider = \"memory-provider\"").expect("parse memory provider");
+    assert_eq!(
+        MemoriesConfig::from(parsed),
+        MemoriesConfig {
+            model_provider: Some("memory-provider".to_string()),
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
 fn memories_config_clamps_count_limits_to_nonzero_values() {
     let config = MemoriesConfig::from(MemoriesToml {
         max_raw_memories_for_consolidation: Some(0),

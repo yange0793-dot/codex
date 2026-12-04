@@ -44,6 +44,21 @@ pub fn start_memories_startup_task(
         .thread_extension_data()
         .get::<ProviderAuthContext>()
         .expect("session startup installs the provider auth context");
+    let config = if let Some(provider_id) = config.memories.model_provider.as_ref() {
+        let Some(provider) = config.model_providers.get(provider_id) else {
+            warn!(
+                provider_id,
+                "configured memory provider was not found; skipping memory startup"
+            );
+            return;
+        };
+        let mut memory_config = config.as_ref().clone();
+        memory_config.model_provider_id = provider_id.clone();
+        memory_config.model_provider = provider.clone();
+        Arc::new(memory_config)
+    } else {
+        config
+    };
     // Dual-write warms v2 while v1 is selected; it is no longer needed after cutover.
     let versions = if config.memories.dual_write && config.memories.version == MemoryVersion::V1 {
         vec![MemoryVersion::V1, MemoryVersion::V2]

@@ -43,10 +43,10 @@ use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_sse_once;
-use core_test_support::responses::mount_sse_repeating;
-use core_test_support::responses::mount_sse_sequence;
 #[cfg(unix)]
 use core_test_support::responses::mount_sse_once_match;
+use core_test_support::responses::mount_sse_repeating;
+use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 #[cfg(unix)]
 use core_test_support::responses::sse_failed;
@@ -849,11 +849,12 @@ async fn memories_startup_phase1_segments_long_rollouts_and_merges_outputs() -> 
     ));
     let (context, config) = memory_startup_context_with_provider(&test, provider).await;
     let memory_version = config.memories.version;
-    let model_name = config
-        .memories
-        .extract_model
-        .clone()
-        .unwrap_or_else(|| context.provider().memory_extraction_preferred_model().to_string());
+    let model_name = config.memories.extract_model.clone().unwrap_or_else(|| {
+        context
+            .provider()
+            .memory_extraction_preferred_model()
+            .to_string()
+    });
     let request_context = context
         .stage_one_request_context(&config, &model_name, ReasoningEffort::Low)
         .await;
@@ -865,9 +866,8 @@ async fn memories_startup_phase1_segments_long_rollouts_and_merges_outputs() -> 
         .unwrap_or(1)
         .min(crate::stage_one::MAX_SEGMENT_TOKENS)
         .max(1);
-    let segment_byte_limit = codex_utils_output_truncation::approx_bytes_for_tokens(
-        segment_token_limit,
-    );
+    let segment_byte_limit =
+        codex_utils_output_truncation::approx_bytes_for_tokens(segment_token_limit);
     let segments = crate::rollout_input::split_rollout_contents(
         memory_version,
         &rollout_contents,
@@ -973,6 +973,127 @@ async fn memories_startup_phase1_explicit_model_override_drives_request_model() 
         Some("override.phase-one")
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn memories_startup_provider_override_routes_both_phases_without_changing_chat()
+-> anyhow::Result<()> {
+    let main_server = start_mock_server().await;
+    let memory_server = start_mock_server().await;
+    let home = Arc::new(TempDir::new()?);
+    let memory_url = memory_server.uri();
+    let test = memory_test_codex(Arc::clone(&home), startup_test_memories_config())
+        .with_config(move |config| {
+            let mut provider = config.model_provider.clone();
+            provider.base_url = Some(memory_url);
+            provider.requires_openai_auth = false;
+            provider.experimental_bearer_token = Some("memory-provider-token".to_string().into());
+            config
+                .model_providers
+                .insert("memory-provider".to_string(), provider);
+            config.memories.model_provider = Some("memory-provider".to_string());
+            config.memories.extract_model = Some("memory.phase-one".to_string());
+            config.memories.consolidation_model = Some("memory.phase-two".to_string());
+        })
+        .build_with_auto_env(&main_server)
+        .await?;
+    let db = test.codex.state_db().expect("memory database");
+    seed_stage1_candidate(
+        db.as_ref(),
+        home.path(),
+        chrono::Utc::now() - chrono::Duration::hours(2),
+        "provider-isolation",
+    )
+    .await?;
+    let root = home.path().join("memories");
+    seed_required_memory_artifacts(&root).await?;
+    let extracted = json!({
+        "raw_memory": "memory from the configured memory provider",
+        "rollout_summary": "provider isolation source",
+        "rollout_slug": "provider-isolation"
+    })
+    .to_string();
+    let memory_requests = mount_sse_sequence(
+        &memory_server,
+        vec![
+            sse(vec![
+                ev_response_created("memory-extract"),
+                ev_assistant_message("memory-extract-message", &extracted),
+                ev_completed("memory-extract"),
+            ]),
+            sse(vec![
+                ev_response_created("memory-consolidate"),
+                ev_assistant_message("memory-consolidate-message", "consolidated"),
+                ev_completed("memory-consolidate"),
+            ]),
+        ],
+    )
+    .await;
+    let main_requests = mount_sse_once(
+        &main_server,
+        sse(vec![
+            ev_response_created("main-response"),
+            ev_assistant_message("main-message", "main provider unchanged"),
+            ev_completed("main-response"),
+        ]),
+    )
+    .await;
+
+    trigger_memories_startup(&test).await;
+    let requests = wait_for_request(&memory_requests, 2).await;
+    assert_eq!(requests[0].body_json()["model"], "memory.phase-one");
+    assert_eq!(requests[1].body_json()["model"], "memory.phase-two");
+    for request in &requests {
+        assert_eq!(
+            request.header("authorization").as_deref(),
+            Some("Bearer memory-provider-token")
+        );
+    }
+    assert!(main_requests.requests().is_empty());
+    wait_for_phase2_workspace_reset(db.memories(), &root).await?;
+    assert_eq!(
+        test.config.model_provider.base_url,
+        Some(format!("{}/v1", main_server.uri()))
+    );
+    assert_ne!(test.config.model_provider_id, "memory-provider");
+
+    test.submit_turn("confirm the conversation provider is unchanged")
+        .await?;
+    assert_eq!(main_requests.requests().len(), 1);
+    assert_ne!(
+        main_requests
+            .single_request()
+            .header("authorization")
+            .as_deref(),
+        Some("Bearer memory-provider-token")
+    );
+    assert_eq!(memory_requests.requests().len(), 2);
+    shutdown_test_codex(&test).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memories_startup_unknown_provider_never_falls_back_to_chat() -> anyhow::Result<()> {
+    let server = start_mock_server().await;
+    let home = Arc::new(TempDir::new()?);
+    let mut memories = startup_test_memories_config();
+    memories.model_provider = Some("missing-memory-provider".to_string());
+    let test = memory_test_codex(Arc::clone(&home), memories)
+        .build_with_auto_env(&server)
+        .await?;
+    let requests = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("unexpected-request"),
+            ev_completed("unexpected-request"),
+        ]),
+    )
+    .await;
+    trigger_memories_startup(&test).await;
+    assert!(!home.path().join("memories").exists());
+    assert!(requests.requests().is_empty());
+    shutdown_test_codex(&test).await?;
     Ok(())
 }
 
@@ -1192,7 +1313,8 @@ async fn run_memory_phase_one_model_request_test(
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].raw_memory, "");
         assert!(
-            requests[0].body_contains_text("rollout_primary_git_branch_hint: feature/memory-source")
+            requests[0]
+                .body_contains_text("rollout_primary_git_branch_hint: feature/memory-source")
         );
         assert!(
             requests[0]

@@ -3169,6 +3169,10 @@
           "format": "int64",
           "type": "integer"
         },
+        "model_provider": {
+          "description": "Provider used for memory extraction and consolidation. Defaults to the conversation provider.",
+          "type": "string"
+        },
         "use_memories": {
           "description": "When `false`, skip injecting memory usage instructions into developer prompts.",
           "type": "boolean"
