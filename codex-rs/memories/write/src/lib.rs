@@ -87,6 +87,7 @@ mod stage_one {
     pub(super) const JOB_RETRY_DELAY_SECONDS: i64 = 3_600;
     pub(super) const THREAD_SCAN_LIMIT: usize = 5_000;
     pub(super) const PRUNE_BATCH_SIZE: usize = 200;
+    pub(super) const MAX_SEGMENT_TOKENS: usize = 64_000;
 
     /// Prompt used for phase 1 extraction.
     pub(super) const PROMPT: &str = include_str!("../templates/memories/stage_one_system.md");

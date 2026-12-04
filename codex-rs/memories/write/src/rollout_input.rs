@@ -1,10 +1,10 @@
 //! Reads recent rollout evidence and selects v2 input by provenance in chronological order.
 //! Human replies retain their questions; message media is replaced with placeholders.
-//! Budgets use the same token estimate as the rest of the memory pipeline.
-//! Extraction chunks preserve selected evidence in order within bounded messages.
+//! Extraction chunks preserve sanitized evidence in order within bounded messages.
 
 use codex_core::context::ContextualUserFragment;
 use codex_core::context::MemoryContextFragment;
+use codex_protocol::MemoryVersion;
 use codex_protocol::ToolName;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::MessagePhase;
@@ -86,10 +86,8 @@ pub(crate) async fn read_recent_rollout_items(path: &Path) -> anyhow::Result<Vec
     result
 }
 
-const OMITTED: &str = "[... response items omitted ...]\n";
 const TRUNCATION_RESERVE_BYTES: usize = 96;
 const TOOL_OUTPUT_TOKENS: usize = 2_000;
-const MAX_ROW_BYTES: usize = 10_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Tier {
@@ -101,11 +99,8 @@ enum Tier {
     Tool,
 }
 
-/// Select newest evidence first within each tier, but render in source order.
-pub(crate) fn serialize_tiered_input(
-    items: &[RolloutItem],
-    token_limit: usize,
-) -> anyhow::Result<String> {
+/// Keep all sanitized evidence; request-size budgeting happens after serialization.
+pub(crate) fn serialize_tiered_input(items: &[RolloutItem]) -> anyhow::Result<String> {
     let mut rows = Vec::new();
     let mut user_input_calls = HashMap::new();
     for item in items {
@@ -258,58 +253,173 @@ pub(crate) fn serialize_tiered_input(
                 ),
             );
         }
-        text = truncate_text(
-            &text,
-            TruncationPolicy::Bytes(MAX_ROW_BYTES - TRUNCATION_RESERVE_BYTES),
-        );
-        rows.push((tier, format!("[{label}]\n{text}\n")));
+        rows.push(format!("[{label}]\n{text}\n"));
     }
-    let mut remaining = approx_bytes_for_tokens(token_limit).saturating_sub(OMITTED.len());
-    let mut selected = vec![None; rows.len()];
-    for tier in [
-        Tier::Human,
-        Tier::Final,
-        Tier::OtherAgent,
-        Tier::Commentary,
-        Tier::Context,
-        Tier::Tool,
-    ] {
-        for (index, (row_tier, text)) in rows.iter().enumerate().rev() {
-            if *row_tier != tier || remaining <= OMITTED.len() + TRUNCATION_RESERVE_BYTES {
-                continue;
+    Ok(rows.join(""))
+}
+
+pub(crate) fn split_rollout_contents(
+    version: MemoryVersion,
+    contents: &str,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<String>> {
+    anyhow::ensure!(max_bytes >= 1_024, "memory extraction segment budget is too small");
+    match version {
+        MemoryVersion::V1 => split_json_rollout_contents(contents, max_bytes),
+        MemoryVersion::V2 => Ok(split_tiered_rollout_contents(contents, max_bytes)),
+    }
+}
+
+fn split_json_rollout_contents(contents: &str, max_bytes: usize) -> anyhow::Result<Vec<String>> {
+    let items: Vec<serde_json::Value> = serde_json::from_str(contents)?;
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_bytes = 2;
+
+    for item in items {
+        let serialized = serde_json::to_string(&item)?;
+        if serialized.len().saturating_add(2) > max_bytes {
+            flush_json_chunk(&mut chunks, &mut current, &mut current_bytes);
+            let fragments = split_utf8(&serialized, (max_bytes / 4).max(1));
+            let fragment_count = fragments.len();
+            for (index, fragment) in fragments.into_iter().enumerate() {
+                let record = serde_json::to_string(&serde_json::json!({
+                    "type": "rollout_record_fragment",
+                    "part": index + 1,
+                    "parts": fragment_count,
+                    "json_fragment": fragment,
+                }))?;
+                append_json_record(
+                    &mut chunks,
+                    &mut current,
+                    &mut current_bytes,
+                    record,
+                    max_bytes,
+                );
             }
-            let budget = remaining - OMITTED.len();
-            let text = if text.len() <= budget {
-                text.clone()
-            } else {
-                truncate_text(
-                    text,
-                    TruncationPolicy::Bytes(budget - TRUNCATION_RESERVE_BYTES),
-                )
-            };
-            remaining = remaining.saturating_sub(text.len() + OMITTED.len());
-            selected[index] = Some(text);
+        } else {
+            append_json_record(
+                &mut chunks,
+                &mut current,
+                &mut current_bytes,
+                serialized,
+                max_bytes,
+            );
         }
     }
-    let mut rendered = String::new();
-    let mut gap = false;
-    for row in selected {
-        match row {
-            Some(text) => {
-                rendered.push_str(&text);
-                gap = false;
-            }
-            None if !gap => {
-                rendered.push_str(OMITTED);
-                gap = true;
-            }
-            None => {}
+
+    flush_json_chunk(&mut chunks, &mut current, &mut current_bytes);
+    if chunks.is_empty() {
+        chunks.push("[]".to_string());
+    }
+    Ok(chunks)
+}
+
+fn append_json_record(
+    chunks: &mut Vec<String>,
+    current: &mut String,
+    current_bytes: &mut usize,
+    record: String,
+    max_bytes: usize,
+) {
+    let separator_bytes = usize::from(!current.is_empty());
+    if current_bytes
+        .saturating_add(separator_bytes)
+        .saturating_add(record.len())
+        .saturating_add(1)
+        > max_bytes
+    {
+        flush_json_chunk(chunks, current, current_bytes);
+    }
+
+    if !current.is_empty() {
+        current.push(',');
+        *current_bytes += 1;
+    }
+    current.push_str(&record);
+    *current_bytes += record.len();
+}
+
+fn flush_json_chunk(chunks: &mut Vec<String>, current: &mut String, current_bytes: &mut usize) {
+    if current.is_empty() {
+        return;
+    }
+    let mut chunk = String::with_capacity(*current_bytes);
+    chunk.push('[');
+    chunk.push_str(current);
+    chunk.push(']');
+    chunks.push(chunk);
+    current.clear();
+    *current_bytes = 2;
+}
+
+fn split_tiered_rollout_contents(contents: &str, max_bytes: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut row = String::new();
+
+    for line in contents.split_inclusive('\n') {
+        if is_tiered_row_start(line) && !row.is_empty() {
+            append_text_row(&mut chunks, &mut current, &row, max_bytes);
+            row.clear();
         }
+        row.push_str(line);
     }
-    if rendered.len() > approx_bytes_for_tokens(token_limit) {
-        return Ok(String::new());
+    if !row.is_empty() {
+        append_text_row(&mut chunks, &mut current, &row, max_bytes);
     }
-    Ok(rendered)
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
+}
+
+fn is_tiered_row_start(line: &str) -> bool {
+    matches!(
+        line.trim_end(),
+        "[human user]"
+            | "[assistant final]"
+            | "[assistant commentary]"
+            | "[other agent]"
+            | "[harness context]"
+            | "[tool]"
+            | "[... response items omitted ...]"
+    )
+}
+
+fn append_text_row(chunks: &mut Vec<String>, current: &mut String, row: &str, max_bytes: usize) {
+    if row.len() > max_bytes {
+        if !current.is_empty() {
+            chunks.push(std::mem::take(current));
+        }
+        let fragments = split_utf8(row, max_bytes);
+        chunks.extend(fragments.into_iter().map(str::to_string));
+    } else {
+        if current.len().saturating_add(row.len()) > max_bytes && !current.is_empty() {
+            chunks.push(std::mem::take(current));
+        }
+        current.push_str(row);
+    }
+}
+
+fn split_utf8(text: &str, max_bytes: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut remaining = text;
+    while !remaining.is_empty() {
+        let mut end = remaining.floor_char_boundary(max_bytes.min(remaining.len()));
+        if end == 0 {
+            end = remaining
+                .char_indices()
+                .nth(1)
+                .map_or(remaining.len(), |(index, _)| index);
+        }
+        chunks.push(&remaining[..end]);
+        remaining = &remaining[end..];
+    }
+    chunks
 }
 
 /// Splits already-budgeted extraction input without dropping evidence.

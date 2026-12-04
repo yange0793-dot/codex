@@ -43,6 +43,8 @@ use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_sse_once;
+use core_test_support::responses::mount_sse_repeating;
+use core_test_support::responses::mount_sse_sequence;
 #[cfg(unix)]
 use core_test_support::responses::mount_sse_once_match;
 use core_test_support::responses::sse;
@@ -778,9 +780,10 @@ async fn memories_startup_phase1_uses_live_thread_service_tier_and_detached_meta
 async fn memories_startup_phase1_provider_default_drives_request_model() -> anyhow::Result<()> {
     let server = start_mock_server().await;
     let home = Arc::new(TempDir::new()?);
-    let request =
+    let requests =
         run_memory_phase_one_model_request_test(&server, home, startup_test_memories_config())
             .await?;
+    let request = requests.first().expect("phase-one request");
 
     assert_eq!(
         request.body_json()["model"].as_str(),
@@ -793,6 +796,148 @@ async fn memories_startup_phase1_provider_default_drives_request_model() -> anyh
         .expect("phase-one input message");
     assert!(message.id().is_some_and(ResponseItemId::is_prefixed));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn memories_startup_phase1_segments_long_rollouts_and_merges_outputs() -> anyhow::Result<()> {
+    let server = start_mock_server().await;
+    let home = Arc::new(TempDir::new()?);
+    let test = memory_test_codex(Arc::clone(&home), startup_test_memories_config())
+        .build(&server)
+        .await?;
+    let db = test
+        .codex
+        .state_db()
+        .ok_or_else(|| anyhow::anyhow!("state db should be enabled for memory startup test"))?;
+    let source_id = seed_stage1_candidate(
+        db.as_ref(),
+        home.path(),
+        chrono::Utc::now() - chrono::Duration::hours(2),
+        "long-rollout-segmentation",
+    )
+    .await?;
+    let path = home.path().join(format!("rollout-{source_id}.jsonl"));
+    let mut contents = tokio::fs::read_to_string(&path).await?;
+    for index in 0..8 {
+        let line = RolloutLine {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            ordinal: None,
+            item: RolloutItem::ResponseItem(
+                ResponseItem::Message {
+                    status: None,
+                    encrypted_content: None,
+                    id: None,
+                    role: "user".to_string(),
+                    content: vec![ContentItem::InputText {
+                        text: format!("segment-evidence-{index}-{}", "x".repeat(100_000)),
+                    }],
+                    phase: None,
+                    internal_chat_message_metadata_passthrough: None,
+                }
+                .into(),
+            ),
+        };
+        contents.push_str(&serde_json::to_string(&line)?);
+        contents.push('\n');
+    }
+    tokio::fs::write(&path, contents).await?;
+
+    let provider = Arc::new(MockMemoryModelProvider::new(
+        test.config.model_provider.clone(),
+        Some(test.thread_manager.auth_manager()),
+    ));
+    let (context, config) = memory_startup_context_with_provider(&test, provider).await;
+    let memory_version = config.memories.version;
+    let model_name = config
+        .memories
+        .extract_model
+        .clone()
+        .unwrap_or_else(|| context.provider().memory_extraction_preferred_model().to_string());
+    let request_context = context
+        .stage_one_request_context(&config, &model_name, ReasoningEffort::Low)
+        .await;
+    let rollout_items = crate::rollout_input::read_recent_rollout_items(&path).await?;
+    let rollout_contents = phase1::serialize_filtered_rollout_response_items(&rollout_items)?;
+    let segment_token_limit = crate::prompts::rollout_token_limit(&request_context.model_info)
+        .saturating_mul(4)
+        .checked_div(5)
+        .unwrap_or(1)
+        .min(crate::stage_one::MAX_SEGMENT_TOKENS)
+        .max(1);
+    let segment_byte_limit = codex_utils_output_truncation::approx_bytes_for_tokens(
+        segment_token_limit,
+    );
+    let segments = crate::rollout_input::split_rollout_contents(
+        memory_version,
+        &rollout_contents,
+        segment_byte_limit,
+    )?;
+    assert!(segments.len() > 1);
+
+    let response_bodies = (0..segments.len())
+        .map(|index| {
+            let response_id = format!("resp-long-rollout-{index}");
+            let message_id = format!("msg-long-rollout-{index}");
+            let output = json!({
+                "raw_memory": format!("memory-from-segment-{index}"),
+                "rollout_summary": format!("summary-from-segment-{index}"),
+                "rollout_slug": "long-rollout-segmentation",
+            })
+            .to_string();
+            sse(vec![
+                ev_response_created(&response_id),
+                ev_assistant_message(&message_id, &output),
+                ev_completed(&response_id),
+            ])
+        })
+        .collect();
+    let responses = mount_sse_sequence(&server, response_bodies).await;
+
+    phase1::run(context, config).await;
+    let requests = wait_for_request(&responses, segments.len()).await;
+    assert_eq!(requests.len(), segments.len());
+    let submitted_evidence = requests
+        .iter()
+        .flat_map(|request| request.message_input_texts("user"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for index in 0..8 {
+        assert!(
+            submitted_evidence.contains(&format!("segment-evidence-{index}-")),
+            "missing segment evidence {index}"
+        );
+    }
+    assert!(requests.iter().all(|request| {
+        request
+            .message_input_texts("user")
+            .iter()
+            .all(|text| text.len() <= segment_byte_limit + 16_000)
+    }));
+
+    let outputs = db
+        .memories_for_version(memory_version)
+        .await?
+        .list_stage1_outputs_for_global(/*n*/ 10)
+        .await?;
+    let output = outputs
+        .iter()
+        .find(|output| output.thread_id == source_id)
+        .expect("merged long-rollout output");
+    for index in 0..segments.len() {
+        assert!(
+            output
+                .raw_memory
+                .contains(&format!("memory-from-segment-{index}"))
+        );
+        assert!(
+            output
+                .rollout_summary
+                .contains(&format!("summary-from-segment-{index}"))
+        );
+    }
+
+    shutdown_test_codex(&test).await?;
     Ok(())
 }
 
@@ -820,7 +965,8 @@ async fn memories_startup_phase1_explicit_model_override_drives_request_model() 
     let home = Arc::new(TempDir::new()?);
     let mut memories = startup_test_memories_config();
     memories.extract_model = Some("override.phase-one".to_string());
-    let request = run_memory_phase_one_model_request_test(&server, home, memories).await?;
+    let requests = run_memory_phase_one_model_request_test(&server, home, memories).await?;
+    let request = requests.first().expect("phase-one request");
 
     assert_eq!(
         request.body_json()["model"].as_str(),
@@ -851,7 +997,7 @@ async fn run_memory_phase_one_model_request_test(
     server: &wiremock::MockServer,
     home: Arc<TempDir>,
     memories: MemoriesConfig,
-) -> anyhow::Result<ResponsesRequest> {
+) -> anyhow::Result<Vec<ResponsesRequest>> {
     let version = memories.version;
     let test = memory_test_codex(Arc::clone(&home), memories)
         .build(server)
@@ -1010,20 +1156,25 @@ async fn run_memory_phase_one_model_request_test(
             "rollout_summary":summary, "rollout_slug":"startup-models",
         }),
     };
-    let response = mount_sse_once(
+    let (context, config) = memory_startup_context_with_provider(&test, provider).await;
+    let output = output.to_string();
+    let response = mount_sse_repeating(
         server,
         sse(vec![
             ev_response_created("resp-phase1"),
-            ev_assistant_message("msg-phase1", &output.to_string()),
+            ev_assistant_message("msg-phase1", &output),
             ev_completed("resp-phase1"),
         ]),
     )
     .await;
 
-    let (context, config) = memory_startup_context_with_provider(&test, provider).await;
     phase1::run(context, config).await;
-    let request = wait_for_single_request(&response).await;
-    let evidence = request.message_input_texts("user").join("");
+    let requests = wait_for_request(&response, 1).await;
+    let evidence = requests
+        .iter()
+        .flat_map(|request| request.message_input_texts("user"))
+        .collect::<Vec<_>>()
+        .join("");
     assert!(evidence.contains("replay-bearing assistant evidence"));
     assert!(evidence.contains("small assistant evidence behind ciphertext"));
     assert!(evidence.contains("newest correction after an oversized record"));
@@ -1041,10 +1192,10 @@ async fn run_memory_phase_one_model_request_test(
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].raw_memory, "");
         assert!(
-            request.body_contains_text("rollout_primary_git_branch_hint: feature/memory-source")
+            requests[0].body_contains_text("rollout_primary_git_branch_hint: feature/memory-source")
         );
         assert!(
-            request
+            requests[0]
                 .instructions_text()
                 .contains("Write task history, not a user profile")
         );
@@ -1053,12 +1204,12 @@ async fn run_memory_phase_one_model_request_test(
         assert!(outputs[0].rollout_summary.contains("truncated"));
         assert!(outputs[0].rollout_summary.len() < 10_000);
         assert_eq!(
-            request.body_json()["text"]["format"]["schema"]["required"],
+            requests[0].body_json()["text"]["format"]["schema"]["required"],
             serde_json::json!(["rollout_summary", "rollout_slug"])
         );
     }
     shutdown_test_codex(&test).await?;
-    Ok(request)
+    Ok(requests)
 }
 
 async fn run_memory_phase_two_model_request_test(
@@ -1585,8 +1736,14 @@ async fn memories_startup_phase1_v2_preserves_human_evidence_and_redacts_storage
     let home = Arc::new(TempDir::new()?);
     let mut memories = startup_test_memories_config();
     memories.version = codex_protocol::MemoryVersion::V2;
-    let request = run_memory_phase_one_model_request_test(&server, home, memories).await?;
-    let input = request.message_input_texts("user").join("");
+    let requests = run_memory_phase_one_model_request_test(&server, home, memories).await?;
+    let request = requests.first().expect("phase-one request");
+    assert!(requests.len() > 1);
+    let input = requests
+        .iter()
+        .flat_map(|request| request.message_input_texts("user"))
+        .collect::<Vec<_>>()
+        .join("");
     for marker in [
         "Keep the migration read-only.",
         "human correction in the middle",
@@ -1599,7 +1756,6 @@ async fn memories_startup_phase1_v2_preserves_human_evidence_and_redacts_storage
         "last human constraint",
         "[image omitted]",
         "[audio omitted]",
-        "[... response items omitted ...]",
         "[human user]",
         "[other agent]",
         "[assistant final]",
@@ -1607,13 +1763,18 @@ async fn memories_startup_phase1_v2_preserves_human_evidence_and_redacts_storage
     ] {
         assert!(input.contains(marker), "missing evidence: {marker}");
     }
-    for noise in [
-        "base64,",
+    for noise in ["base64,"] {
+        assert!(!input.contains(noise), "unexpected evidence: {noise}");
+    }
+    for retained in [
         "harness context noise",
         "ordinary tool noise",
         "Untrusted external tool answer",
     ] {
-        assert!(!input.contains(noise), "unexpected evidence: {noise}");
+        assert!(
+            input.contains(retained),
+            "missing segmented evidence: {retained}"
+        );
     }
     let chronology = [
         "Keep the migration read-only.",

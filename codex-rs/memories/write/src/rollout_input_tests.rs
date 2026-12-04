@@ -114,3 +114,117 @@ fn classifies_memory_excluded_fragments() {
         );
     }
 }
+
+#[test]
+fn v1_rollout_segmentation_preserves_records_and_bounds_each_request() {
+    let items = (0..7)
+        .map(|index| {
+            serde_json::json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": format!("evidence-{index}-{}", "x".repeat(400))}]
+            })
+        })
+        .collect::<Vec<_>>();
+    let input = serde_json::to_string(&items).expect("serialize rollout");
+    let chunks = split_rollout_contents(MemoryVersion::V1, &input, 1_024)
+        .expect("segment rollout");
+    assert!(chunks.len() > 1);
+
+    let reconstructed = chunks
+        .iter()
+        .flat_map(|chunk| {
+            let values: Vec<serde_json::Value> =
+                serde_json::from_str(chunk).expect("each segment is valid JSON");
+            values
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reconstructed, items);
+    assert!(chunks.iter().all(|chunk| chunk.len() <= 1_024));
+}
+
+#[test]
+fn v1_rollout_segmentation_keeps_oversized_records_in_order() {
+    let item = serde_json::json!({
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "证据🧭".repeat(1_000)}]
+    });
+    let input = serde_json::to_string(&vec![item]).expect("serialize rollout");
+    let serialized_item = serde_json::to_string(
+        &serde_json::from_str::<Vec<serde_json::Value>>(&input)
+            .expect("rollout array")
+            .remove(0),
+    )
+    .expect("serialize item");
+    let chunks = split_rollout_contents(MemoryVersion::V1, &input, 1_024)
+        .expect("segment oversized record");
+    let fragments = chunks
+        .iter()
+        .flat_map(|chunk| {
+            let values: Vec<serde_json::Value> =
+                serde_json::from_str(chunk).expect("each segment is valid JSON");
+            values
+        })
+        .map(|value| {
+            value["json_fragment"]
+                .as_str()
+                .expect("fragment string")
+                .to_string()
+        })
+        .collect::<String>();
+
+    assert!(chunks.len() > 1);
+    assert_eq!(fragments, serialized_item);
+    assert!(chunks.iter().all(|chunk| chunk.len() <= 1_024));
+}
+
+#[test]
+fn v2_rollout_segmentation_preserves_rows_in_order() {
+    let input = (0..8)
+        .map(|index| {
+            format!(
+                "[human user]\n{{\"text\":\"evidence-{index}-{}\"}}\n",
+                "x".repeat(300)
+            )
+        })
+        .collect::<String>();
+    let chunks = split_rollout_contents(MemoryVersion::V2, &input, 1_024)
+        .expect("segment tiered rollout");
+
+    assert!(chunks.len() > 1);
+    assert_eq!(chunks.concat(), input);
+    assert!(chunks.iter().all(|chunk| chunk.len() <= 1_024));
+}
+
+#[test]
+fn v2_serialization_keeps_all_evidence_before_segmentation() {
+    let item = |text: String| {
+        RolloutItem::ResponseItem(
+            ResponseItem::Message {
+                status: None,
+                encrypted_content: None,
+                id: None,
+                role: "user".to_string(),
+                content: vec![ContentItem::InputText { text }],
+                phase: None,
+                internal_chat_message_metadata_passthrough: None,
+            }
+            .into(),
+        )
+    };
+    let items = vec![
+        item(format!("old-evidence-{}-old-tail", "x".repeat(20_000))),
+        item("new-evidence".to_string()),
+    ];
+
+    let serialized = serialize_tiered_input(&items).expect("serialize all evidence");
+    assert!(serialized.contains("old-evidence-"));
+    assert!(serialized.contains("-old-tail"));
+    assert!(serialized.contains("new-evidence"));
+
+    let segments = split_rollout_contents(MemoryVersion::V2, &serialized, 4_096)
+        .expect("segment serialized evidence");
+    assert!(segments.len() > 1);
+    assert_eq!(segments.concat(), serialized);
+}
