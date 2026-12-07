@@ -10,6 +10,24 @@ export const MODEL = 'chatflow/gpt-6.1-sol';
 export const PROVIDER = 'codex-memory-casa';
 export const JOB_SQL = "SELECT * FROM jobs WHERE kind='memory_consolidate_global' AND job_key='global'";
 
+export function lifecycleEvent(message) {
+  const { method, params = {} } = message;
+  if (method === 'thread/started') return {
+    event: method, threadId: params.thread?.id, source: params.thread?.source,
+    status: params.thread?.status,
+  };
+  if (method === 'turn/started' || method === 'turn/completed') return {
+    event: method, threadId: params.threadId, turnId: params.turn?.id,
+    status: params.turn?.status, error: params.turn?.error,
+  };
+  if (method === 'thread/status/changed') return {
+    event: method, threadId: params.threadId, status: params.status,
+  };
+  if (method === 'error') return { event: method, ...params };
+  if (method === 'thread/closed') return { event: method, threadId: params.threadId };
+  return null;
+}
+
 export function sessionConfig({ extraction = true, maxRollouts = 2 } = {}) {
   return {
     model_provider: PROVIDER,
@@ -64,6 +82,14 @@ export async function runPipeline({
   const stamp = startedAt.replaceAll(':', '-');
   const logPath = path.join(state, `native-${stamp}.log`);
   const receiptPath = path.join(state, `run-${stamp}.json`);
+  const lifecyclePath = path.join(state, `lifecycle-${stamp}.jsonl`);
+  const lifecycle = [];
+  const record = data => {
+    const entry = { at: new Date().toISOString(), ...data };
+    lifecycle.push(entry);
+    appendFileSync(lifecyclePath, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    onEvent(entry);
+  };
   const overrides = { ...config, ...(disableMcp ? disabledMcpServers(codexHome) : {}) };
   const args = ['--no-daemon'];
   for (const [key, value] of Object.entries(overrides)) {
@@ -75,7 +101,7 @@ export async function runPipeline({
       ...process.env, CODEX_HOME: codexHome,
       NO_PROXY: `${process.env.NO_PROXY || ''},localhost,127.0.0.1,::1`,
       no_proxy: `${process.env.no_proxy || ''},localhost,127.0.0.1,::1`,
-      RUST_LOG: 'codex_memories_write=info,codex_http_client=debug',
+      RUST_LOG: 'warn,codex_memories_write=debug,codex_http_client=debug',
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -97,6 +123,7 @@ export async function runPipeline({
   child.on('error', error => { exited = true; rejectPending(error); });
   child.on('exit', (code, signal) => {
     exited = true;
+    record({ event: 'process_exit', code, signal });
     rejectPending(new Error(`Memory app-server exited ${code}/${signal}`));
   });
   child.stderr.setEncoding('utf8');
@@ -107,14 +134,16 @@ export async function runPipeline({
   createInterface({ input: child.stdout }).on('line', line => {
     let message;
     try { message = JSON.parse(line); } catch { return; }
-    const item = pending.get(message.id);
+    const notification = lifecycleEvent(message);
+    if (notification) record(notification);
+    const item = message.method ? undefined : pending.get(message.id);
     if (item) {
       pending.delete(message.id);
       if (message.error) item.reject(new Error(JSON.stringify(message.error)));
       else item.resolve(message.result);
     } else if (message.method === 'turn/completed' && message.params.threadId === rootId) {
       rootTurn = message.params.turn;
-      onEvent({ event: 'root_turn_completed', status: rootTurn.status });
+      onEvent({ event: 'root_turn_completed', status: rootTurn.status, error: rootTurn.error });
     }
   });
   function request(method, params) {
@@ -135,6 +164,8 @@ export async function runPipeline({
     "SELECT job_key,status,started_at,finished_at,last_error,input_watermark,last_success_watermark FROM jobs WHERE kind='memory_stage1' AND worker_id=?",
   ).all(rootId) : [];
   const save = result => {
+    result.lifecyclePath = lifecyclePath;
+    result.lifecycle = [...lifecycle];
     writeFileSync(receiptPath, `${JSON.stringify(result, null, 2)}\n`, { mode: 0o600 });
     return result;
   };
@@ -204,7 +235,7 @@ export async function runPipeline({
   } catch (error) {
     error.rootId = rootId;
     error.stderr = stderr;
-    if (!error.result) save({
+    if (!error.result) error.result = save({
       startedAt, finishedAt: new Date().toISOString(), rootId, binary, model: config.model,
       passed: false, error: error.message, extractionJobs: extractionJobs(),
       job: db.prepare(JOB_SQL).get(), receiptPath, logPath,

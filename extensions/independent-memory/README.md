@@ -36,6 +36,10 @@ The existing minute-based LaunchAgent invokes `runtime/worker.mjs`.
 The worker skips sessions younger than six hours, preserves the ten-day lookback
 and two-rollout batch size, and checks native success watermarks and leases.
 Consolidation failures retain the existing bounded 1/5/15-minute retry schedule.
+Retries use the same native runner as normal maintenance, with plugin, hook and
+MCP settings applied before app-server initialization. Run receipts include thread
+and turn lifecycle errors; the matching `lifecycle-*.jsonl` also records process
+exit status.
 Normal maintenance scans are separated by at least five minutes after a run.
 Completed consolidation is revisited after the native six-hour cooldown so
 standalone memory notes are also included when there are no new extraction jobs.

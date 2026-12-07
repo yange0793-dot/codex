@@ -7,6 +7,7 @@ import test from 'node:test';
 import {
   RETRY_DELAYS_SECONDS, retryPlan, sessionOverrides, tick,
 } from '../runtime/retry.mjs';
+import { PROVIDER } from '../runtime/native.mjs';
 
 function fixture(t, overrides = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'codex-memory-retry-test-'));
@@ -194,5 +195,8 @@ test('retry session pins Chatflow Sol and excludes extraction candidates', () =>
   assert.equal(config['memories.max_rollout_age_days'], 0);
   assert.equal(config['memories.min_rollout_idle_hours'], 48);
   assert.equal(config['memories.generate_memories'], false);
-  assert.equal(config['model_providers.memory_retry_router'].base_url, 'http://127.0.0.1:8787/v1');
+  assert.equal(config.model_provider, PROVIDER);
+  assert.equal(config['memories.model_provider'], PROVIDER);
+  assert.equal(config['features.hooks'], false);
+  assert.equal(config['features.plugins'], false);
 });

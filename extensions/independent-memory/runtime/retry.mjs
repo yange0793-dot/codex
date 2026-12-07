@@ -1,16 +1,11 @@
-import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_HOME, JOB_SQL, assertRoute, runPipeline, sessionConfig } from './native.mjs';
 
 export const RETRY_DELAYS_SECONDS = [60, 300, 900];
-const CONSOLIDATION_MODEL = 'chatflow/gpt-6.1-sol';
-const JOB_SQL = "SELECT * FROM jobs WHERE kind='memory_consolidate_global' AND job_key='global'";
-const DEFAULT_HOME = '/Users/tufu/.codex';
 const nowSeconds = () => Math.floor(Date.now() / 1000);
-const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
 export function retryPlan(job, previous = {}, now = nowSeconds()) {
   if (!job) return { status: 'idle', attempts: 0 };
@@ -34,165 +29,14 @@ export function retryPlan(job, previous = {}, now = nowSeconds()) {
   return { ...state, nextRetryAt, status: now < nextRetryAt ? 'waiting' : 'due' };
 }
 
-export function sessionOverrides(baseUrl = 'http://127.0.0.1:8787/v1') {
-  return {
-    model_provider: 'memory_retry_router',
-    model: CONSOLIDATION_MODEL,
-    'model_providers.memory_retry_router': {
-      name: 'Memory retry via MixRouter',
-      base_url: baseUrl,
-      wire_api: 'responses',
-      env_key: 'CODEX_MEMORY_RETRY_TOKEN',
-      request_max_retries: 0,
-      stream_max_retries: 0,
-      requires_openai_auth: false,
-      supports_websockets: false,
-    },
-    'features.memories': true,
-    'features.apps': false,
-    'features.plugins': false,
-    'features.multi_agent': false,
-    'features.hooks': false,
-    'memories.model_provider': 'memory_retry_router',
-    'memories.version': 'v1',
-    'memories.dual_write': false,
-    'memories.generate_memories': false,
-    'memories.use_memories': false,
-    'memories.max_rollout_age_days': 0,
-    'memories.min_rollout_idle_hours': 48,
-    'memories.extract_model': CONSOLIDATION_MODEL,
-    'memories.consolidation_model': CONSOLIDATION_MODEL,
-  };
+export function sessionOverrides() {
+  return sessionConfig({ extraction: false });
 }
 
-export async function assertConsolidationRoute() {
-  const response = await fetch('http://127.0.0.1:8788/api/routing/preview', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ app: 'codex', model: CONSOLIDATION_MODEL }),
-    signal: AbortSignal.timeout(10000),
-  });
-  const preview = await response.json();
-  if (!response.ok || preview.selection?.predicted?.providerId !== 'cmw809k3zbo4a'
-      || preview.selection?.predicted?.model !== 'gpt-6.1-sol'
-      || preview.selection?.candidates?.length !== 1) {
-    throw new Error('Chatflow gpt-6.1-sol is not the sole routing candidate');
-  }
-}
+export const assertConsolidationRoute = assertRoute;
 
-export async function runNativeConsolidation({
-  codexHome = DEFAULT_HOME, cwd = '/Users/tufu',
-  config = sessionOverrides(), onStarted = () => {},
-  pollMs = 5000, deadlineMs = 40 * 60 * 1000,
-} = {}) {
-  const launcher = '/Users/tufu/.local/share/codex-memory/bin/codex';
-  const child = spawn(launcher, ['--no-daemon', 'app-server', '--stdio'], {
-    cwd,
-    env: {
-      ...process.env, CODEX_HOME: codexHome, CODEX_MEMORY_RETRY_TOKEN: 'mixrouter-local',
-      NO_PROXY: `${process.env.NO_PROXY || ''},localhost,127.0.0.1,::1`,
-      no_proxy: `${process.env.no_proxy || ''},localhost,127.0.0.1,::1`,
-    },
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  const db = new DatabaseSync(path.join(codexHome, 'memories_1.sqlite'), { readOnly: true });
-  db.exec('PRAGMA busy_timeout=5000');
-  const pending = new Map();
-  let id = 0;
-  let exited = false;
-  let rootId;
-  let stderr = '';
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', text => { stderr = (stderr + text).slice(-12000); });
-  const rejectPending = error => {
-    for (const item of pending.values()) item.reject(error);
-    pending.clear();
-  };
-  child.on('error', error => { exited = true; rejectPending(error); });
-  child.on('exit', (code, signal) => {
-    exited = true;
-    rejectPending(new Error(`App server exited: ${code}/${signal}`));
-  });
-  createInterface({ input: child.stdout }).on('line', line => {
-    let message;
-    try { message = JSON.parse(line); } catch { return; }
-    const item = pending.get(message.id);
-    if (!item) return;
-    pending.delete(message.id);
-    if (message.error) item.reject(new Error(JSON.stringify(message.error)));
-    else item.resolve(message.result);
-  });
-  function request(method, params) {
-    const requestId = ++id;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(requestId);
-        reject(new Error(`Timed out waiting for ${method}`));
-      }, 60000);
-      pending.set(requestId, {
-        resolve: value => { clearTimeout(timer); resolve(value); },
-        reject: error => { clearTimeout(timer); reject(error); },
-      });
-      child.stdin.write(`${JSON.stringify({ id: requestId, method, params })}\n`);
-    });
-  }
-  try {
-    await request('initialize', {
-      clientInfo: { name: 'codex_cli_rs', version: '0.172.0' },
-      capabilities: { experimentalApi: true },
-    });
-    child.stdin.write(`${JSON.stringify({ method: 'initialized' })}\n`);
-    const started = await request('thread/start', {
-      cwd, model: config.model, modelProvider: config.model_provider,
-      approvalPolicy: 'never', sandbox: 'danger-full-access', ephemeral: false, config,
-    });
-    rootId = started.thread.id;
-    onStarted({ rootId, pid: child.pid });
-    await request('turn/start', {
-      threadId: rootId,
-      input: [{
-        type: 'text',
-        text: 'Only activate this root session for built-in pending memory consolidation. Do not use tools or modify files. Reply only OK.',
-      }],
-    });
-    const startedAt = Date.now();
-    let claimed = false;
-    while (Date.now() - startedAt < deadlineMs) {
-      const job = db.prepare(JOB_SQL).get();
-      if (job?.worker_id === rootId) {
-        claimed = true;
-        if (['done', 'error'].includes(job.status)) return { rootId, job };
-      } else if (job?.status === 'running') {
-        return { rootId, job, superseded: true };
-      }
-      if (exited) throw new Error('App server exited before the consolidation finished');
-      if (!claimed && Date.now() - startedAt > 120000) {
-        throw new Error('Native consolidation did not claim the job');
-      }
-      await sleep(pollMs);
-    }
-    throw new Error('Consolidation exceeded its 40-minute retry deadline');
-  } catch (error) {
-    error.rootId = rootId;
-    error.stderr = stderr;
-    throw error;
-  } finally {
-    if (!exited) {
-      child.stdin.end();
-      const deadline = Date.now() + 10000;
-      while (!exited && Date.now() < deadline) await sleep(100);
-      if (!exited) {
-        child.kill('SIGTERM');
-        const terminateDeadline = Date.now() + 5000;
-        while (!exited && Date.now() < terminateDeadline) await sleep(100);
-        if (!exited) {
-          child.kill('SIGKILL');
-          await new Promise(resolve => child.once('exit', resolve));
-        }
-      }
-    }
-    db.close();
-  }
+export function runNativeConsolidation(options = {}) {
+  return runPipeline({ ...options, config: options.config ?? sessionOverrides() });
 }
 
 export async function tick({
@@ -283,6 +127,7 @@ export async function tick({
       }
       const result = await runNative({
         codexHome,
+        onEvent: entry => event('native_event', { detail: entry }),
         onStarted: info => {
           rootId = info.rootId;
           save({ ...state, ...info });
@@ -297,9 +142,10 @@ export async function tick({
       if (result.job.status !== 'done') throw new Error(`Native consolidation failed: ${result.job.last_error}`);
       event('retry_succeeded', {
         attempt: state.attempts, rootId, inputWatermark: result.job.input_watermark,
-        successWatermark: result.job.last_success_watermark,
+        successWatermark: result.job.last_success_watermark, receiptPath: result.receiptPath,
       });
-      save({ status: 'done', attempts: 0, lastSuccessfulRootId: rootId });
+      save({ status: 'done', attempts: 0, lastSuccessfulRootId: rootId,
+        receiptPath: result.receiptPath });
       return state;
     } catch (error) {
       rootId ??= error.rootId;
@@ -311,7 +157,8 @@ export async function tick({
           AND ((status='running' AND worker_id=?)
             OR (status='pending' AND ownership_token IS ? AND worker_id IS ?))
       `).run(clock(), rootId ?? '', initialJob.ownership_token, initialJob.worker_id);
-      event('retry_failed', { attempt: state.attempts, rootId, error: error.message });
+      event('retry_failed', { attempt: state.attempts, rootId, error: error.message,
+        receiptPath: error.result?.receiptPath, lifecycle: error.result?.lifecycle });
       const latest = db.prepare(JOB_SQL).get();
       save(retryPlan(latest, { ...state, lastAttemptFinishedAt: clock() }, clock()));
       return state;
