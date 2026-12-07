@@ -4,6 +4,8 @@ Keep the official Codex CLI independent of local memory-source patches.
 The installed plugin injects existing v1 memory guidance at SessionStart
 (including resume and compact). A pinned, already-built Codex 0.172.0 worker
 retains segmented extraction and independent provider routing.
+On resume and fork it reuses an identical memory message already in the active
+rollout history. A changed summary or later compaction causes fresh injection.
 
 Both extraction and consolidation use `chatflow/gpt-6.1-sol` through the existing
 MixRouter provider. The main conversation's provider, model and effort are

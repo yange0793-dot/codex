@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { eligibleThreads, tick } from '../runtime/worker.mjs';
 import { MODEL, sessionConfig } from '../runtime/native.mjs';
-import { readMemory, summaryPreview } from '../marketplace/plugins/independent-memory/scripts/read-memory.mjs';
+import { needsInjection, readMemory, summaryPreview } from '../marketplace/plugins/independent-memory/scripts/read-memory.mjs';
 
 function fixture(t) {
   const home = mkdtempSync(path.join(os.tmpdir(), 'independent-memory-test-'));
@@ -142,4 +142,20 @@ test('startup memory retains guidance, references and Unicode-safe bounded summa
   assert.ok(!rendered.includes('\uFFFD'));
   assert.ok(!rendered.includes('{{'));
   assert.ok(Buffer.byteLength(summaryPreview(summary)) < 10200);
+});
+
+test('resume reuses unchanged context and restores it after compaction', async t => {
+  const f = fixture(t);
+  const transcript = path.join(f.home, 'session.jsonl');
+  const message = {
+    type: 'response_item', payload: { type: 'message', role: 'developer',
+      content: [{ type: 'input_text', text: 'memory context' }] },
+  };
+  writeFileSync(transcript, JSON.stringify(message) + '\n');
+  const input = { source: 'resume', transcript_path: transcript };
+  assert.equal(await needsInjection(input, 'memory context'), false);
+  assert.equal(await needsInjection(input, 'updated context'), true);
+  assert.equal(await needsInjection({ ...input, source: 'compact' }, 'memory context'), true);
+  writeFileSync(transcript, `${JSON.stringify(message)}\n${JSON.stringify({ type: 'compacted' })}\n`);
+  assert.equal(await needsInjection(input, 'memory context'), true);
 });

@@ -1,6 +1,7 @@
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, createReadStream, mkdirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -38,20 +39,46 @@ export function readMemory(codexHome) {
     .replace('{{ memory_summary }}', summaryPreview(summary));
 }
 
+export async function needsInjection(input, context) {
+  if (!['resume', 'fork'].includes(input.source) || !input.transcript_path) return true;
+  let present = false;
+  const stream = createReadStream(input.transcript_path, { encoding: 'utf8' });
+  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      let record;
+      try { record = JSON.parse(line); } catch { continue; }
+      // Compaction can remove a prior hook message from the active history.
+      if (record.type === 'compacted') present = false;
+      if (record.type === 'response_item' && record.payload?.type === 'message'
+          && record.payload.role === 'developer'
+          && record.payload.content?.some(item => item.text === context)) present = true;
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  } finally {
+    lines.close();
+    stream.destroy();
+  }
+  return !present;
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const input = JSON.parse(readFileSync(0, 'utf8') || '{}');
     const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
     const context = readMemory(codexHome);
+    const inject = context && await needsInjection(input, context);
     if (context) {
-      process.stdout.write(`${JSON.stringify({
+      process.stdout.write(`${JSON.stringify(inject ? {
         hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context },
-      })}\n`);
+      } : {})}\n`);
       const state = path.join(codexHome, 'state', 'independent-memory');
       mkdirSync(state, { recursive: true });
       appendFileSync(path.join(state, 'read-events.jsonl'), `${JSON.stringify({
         at: new Date().toISOString(), sessionId: input.session_id,
-        source: input.source, bytes: Buffer.byteLength(context),
+        source: input.source, bytes: inject ? Buffer.byteLength(context) : 0,
+        injected: Boolean(inject),
       })}\n`, { mode: 0o600 });
     } else {
       process.stdout.write('{}\n');
