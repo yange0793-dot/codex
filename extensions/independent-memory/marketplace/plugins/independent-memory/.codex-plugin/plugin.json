@@ -1,0 +1,6 @@
+{
+  "name": "independent-memory",
+  "version": "1.0.0",
+  "description": "Load shared local memories while an independent worker maintains them.",
+  "hooks": "./hooks/hooks.json"
+}
