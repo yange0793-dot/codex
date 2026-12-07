@@ -70,6 +70,22 @@ test('no eligible work performs no provider or model request', async t => {
   })).status, 'idle');
 });
 
+test('completed consolidation is revisited after its cooldown to include memory notes', async t => {
+  const f = fixture(t);
+  f.memory.exec('UPDATE jobs SET finished_at=70000');
+  let calls = 0;
+  const result = await tick({
+    codexHome: f.home, clock: () => 100000, preflight: async () => {},
+    run: async ({ config }) => {
+      calls++;
+      assert.equal(config['memories.max_rollout_age_days'], 0);
+      return { passed: true, rootId: 'notes-maintenance' };
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.status, 'done');
+});
+
 test('a concurrent invocation cannot create another worker', async t => {
   const f = fixture(t);
   f.add('ready');

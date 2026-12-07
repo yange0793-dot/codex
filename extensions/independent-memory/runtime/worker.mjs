@@ -79,7 +79,7 @@ export async function tick({
     }
     if (!force && previous.nextScanAt > now) return { status: 'idle' };
     const candidates = eligibleThreads(threads, memories, now);
-    const needsConsolidation = !global || (global.status === 'pending'
+    const needsConsolidation = !global || (['done', 'pending'].includes(global.status)
       && (!global.finished_at || global.finished_at <= now - 6 * 3600));
     if (!candidates.length && !needsConsolidation && !consolidateNow) return { status: 'idle' };
     await preflight();

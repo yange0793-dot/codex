@@ -35,6 +35,8 @@ The worker skips sessions younger than six hours, preserves the ten-day lookback
 and two-rollout batch size, and checks native success watermarks and leases.
 Consolidation failures retain the existing bounded 1/5/15-minute retry schedule.
 Normal maintenance scans are separated by at least five minutes after a run.
+Completed consolidation is revisited after the native six-hour cooldown so
+standalone memory notes are also included when there are no new extraction jobs.
 Manual maintenance can use:
 
 ```sh
@@ -47,6 +49,9 @@ explicit maintenance run; it never marks jobs successful or advances watermarks.
 
 The plugin's read template is from OpenAI Codex 0.174.0, under Apache-2.0.
 It keeps the original summary budget and memory citation instructions.
+Codex 0.174.0 pins plugin hook trust with separate `trusted_hash` (declaration)
+and `trusted_content_hash` (plugin files) fields. Use the hashes returned by
+`hooks/list`; its combined `currentHash` must be split at `/` for these fields.
 This package has no Rust build step and does not include the pinned binary.
 It is currently configured for this macOS installation.
 
